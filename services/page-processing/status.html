@@ -1,0 +1,107 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tafsir AI · Page crop</title>
+<style>
+body{background:#f6f5ee;color:#163c36;font:16px system-ui;margin:3vh auto;width:94%;max-width:1320px}
+header,nav,form{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #cbd6ca;padding-bottom:16px}
+h1{font:36px Georgia}button,select,input{font:inherit;border:1px solid #afc2b8;border-radius:8px;padding:10px;background:white}
+button{cursor:pointer;background:#13594d;color:white}button:disabled{opacity:.45}
+article{display:flex;gap:2%;align-items:start}canvas,img{max-width:49%;max-height:70vh;outline:1px solid #ccc}
+canvas{touch-action:none;cursor:crosshair}p{line-height:1.5} [hidden]{display:none}
+@media(max-width:680px){article{display:block}canvas,img{max-width:100%;max-height:none}}
+</style>
+<header><strong>Tafsir AI</strong>API online</header>
+<h1>Crop the manuscript page</h1>
+<form id="login"><input id="pin" type="password" placeholder="Private crop code" autocomplete="off" required><button>Open pages</button></form>
+<nav hidden id="bar"><select id="docs"></select><button id="reset">Restore saved</button><button id="auto">Auto crop</button><button id="full">Full image</button><button id="confirmCrop" disabled>Confirm &amp; process</button></nav>
+<p id="note">Enter the private crop code printed in your Terminal by ./start.sh.</p>
+<article><canvas hidden id="photo"></canvas><img hidden id="output" alt="Crop preview or line overlay"></article>
+<script>
+const $=id=>document.getElementById(id), c=$('photo'),ctx=c.getContext('2d'),img=new Image(),out=$('output')
+let token,items,page,pts,drag=-1,busy=false
+async function request(path,data){
+ const r=await fetch('/crop'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(data),cache:'no-store'})
+ if(!r.ok)throw Error(r.status===401?'Check the private crop code.':'Check the four corners and try again.')
+ return r
+}
+async function task(fn){
+ busy=true;$('bar').inert=true
+ try{await fn()}catch(e){$('note').textContent=e.message}
+ finally{busy=false;$('bar').inert=false}
+}
+function draw(){
+ ctx.drawImage(img,0,0)
+ const scale=c.width/c.getBoundingClientRect().width
+ ctx.beginPath();pts.forEach(([x,y])=>ctx.lineTo(x,y));ctx.closePath()
+ ctx.strokeStyle='#00ffca';ctx.lineWidth=2*scale;ctx.stroke()
+ ctx.rect(0,0,c.width,c.height);ctx.fillStyle='#00142988';ctx.fill('evenodd')
+ for(const [x,y] of pts){ctx.beginPath();ctx.arc(x,y,10*scale,0,7);ctx.fillStyle='#083833';ctx.fill();ctx.stroke()}
+}
+function changed(){
+ $('confirmCrop').disabled=true;out.hidden=true
+ $('note').textContent='Drag the four handles to the page corners. Keep all handwriting inside. Release to update the crop.'
+ draw()
+}
+async function display(response){
+ URL.revokeObjectURL(out.src);out.src=URL.createObjectURL(await response.blob());out.hidden=false
+}
+async function load(){
+ page=items[$('docs').selectedIndex];c.hidden=true;out.hidden=true;$('confirmCrop').disabled=true
+ URL.revokeObjectURL(img.src);img.src=URL.createObjectURL(await (await request('/'+page.key+'/source')).blob())
+ await img.decode();c.width=img.width;c.height=img.height;c.hidden=false
+ $('reset').disabled=!page.done
+ if(page.done){
+  pts=structuredClone(page.points);changed()
+  await display(await request('/'+page.key+'/overlay'))
+  $('note').textContent='Saved crop and line overlay. Drag a corner to adjust or choose Auto crop.'
+ }else await autoCrop()
+}
+$('login').onsubmit=e=>{e.preventDefault();task(async()=>{
+ token=$('pin').value.trim();items=await (await request('')).json()
+ if(!items.length)throw Error('Run pipeline.py to prepare pages.')
+ $('docs').replaceChildren(...items.map(p=>new Option(p.label)))
+ $('login').hidden=true;$('bar').hidden=false;await load()
+})}
+$('docs').onchange=()=>task(load)
+$('reset').onclick=()=>task(load)
+$('auto').onclick=()=>task(autoCrop)
+function fullFrame(){return [[0,0],[c.width-1,0],[c.width-1,c.height-1],[0,c.height-1]]}
+$('full').onclick=()=>task(async()=>{pts=fullFrame();changed();await previewCrop()})
+async function autoCrop(){
+ pts=fullFrame();changed()
+ $('note').textContent='Finding page edges…'
+ pts=await (await request('/'+page.key+'/auto')).json()
+ changed()
+ await previewCrop()
+}
+function point(e){
+ const r=c.getBoundingClientRect()
+ return [[e.clientX-r.left,r.width,c.width],[e.clientY-r.top,r.height,c.height]].map(([v,s,n])=>Math.max(0,Math.min(n-1,Math.round(v*n/s))))
+}
+c.onpointerdown=e=>{
+ if(busy||!e.isPrimary)return
+ const [x,y]=point(e),ds=pts.map(([a,b])=>Math.hypot(x-a,y-b))
+ drag=ds.indexOf(Math.min(...ds));c.setPointerCapture(e.pointerId)
+}
+c.onpointermove=e=>{if(!busy&&drag>=0&&e.isPrimary){pts[drag]=point(e);changed()}}
+c.onlostpointercapture=e=>{
+ if(drag<0||!e.isPrimary)return
+ drag=-1
+ if(!busy)task(previewCrop)
+}
+async function previewCrop(){
+ $('note').textContent='Preparing crop…'
+ await display(await request('/'+page.key+'/preview',pts))
+ $('confirmCrop').disabled=false
+ $('note').textContent=JSON.stringify(pts)===JSON.stringify(fullFrame())
+  ? 'Full image selected. Check all four edges and drag the handles if needed.'
+  : 'Original on the left, cropped page on the right. Adjust any corner or confirm to detect lines.'
+}
+$('confirmCrop').onclick=()=>task(async()=>{
+ const result=await (await request('/'+page.key+'/confirm',pts)).json()
+ page.points=structuredClone(pts);page.done=true;$('reset').disabled=false;$('confirmCrop').disabled=true
+ await display(await request('/'+page.key+'/overlay'))
+ $('note').textContent='Crop saved · '+result.lines+' proposed lines. Check the overlay or select another page.'
+})
+</script></html>
